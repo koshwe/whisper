@@ -1,10 +1,12 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import {
+  createRecoveryCode,
   decryptFile,
   decryptGroupMessage,
   decryptMessage,
   deriveAuthVerifier,
+  deriveRecoveryVerifier,
   encryptFile,
   encryptGroupMessage,
   encryptMessage,
@@ -33,6 +35,7 @@ import {
   setChatHidden,
   removeChat,
   resetKeys as resetKeysRequest,
+  saveRecoveryCode,
   searchUsers,
   sendMessage,
   editMessage,
@@ -655,7 +658,7 @@ export function ChatScreen({ user, identity, onLogout, onAccount }: ChatScreenPr
   const [emojiPick, setEmojiPick] = useState("");
   const [emojiDraft, setEmojiDraft] = useState("");
   const [copiedNonce, setCopiedNonce] = useState<string | null>(null);
-  const [dialog, setDialog] = useState<null | "new" | "safety" | "profile" | "reset" | "password" | "forward" | "delete" | "group" | "people" | "remove">(null);
+  const [dialog, setDialog] = useState<null | "new" | "safety" | "profile" | "reset" | "password" | "recovery" | "forward" | "delete" | "group" | "people" | "remove">(null);
   const [photoGallery, setPhotoGallery] = useState<{ slides: PhotoSlide[]; index: number } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ChatMessage | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -695,6 +698,10 @@ export function ChatScreen({ user, identity, onLogout, onAccount }: ChatScreenPr
   const [notifyOn, setNotifyOn] = useState(readNotifyChoice);
   const [notifyError, setNotifyError] = useState("");
   const [passwordBusy, setPasswordBusy] = useState(false);
+  const [recoveryPassword, setRecoveryPassword] = useState("");
+  const [recoveryShown, setRecoveryShown] = useState("");
+  const [recoveryError, setRecoveryError] = useState("");
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
 
   const conversationsRef = useRef(conversations);
   const messagesRef = useRef(messages);
@@ -2363,6 +2370,29 @@ export function ChatScreen({ user, identity, onLogout, onAccount }: ChatScreenPr
     }
   }
 
+  async function saveRecovery(event: FormEvent) {
+    event.preventDefault();
+    if (recoveryPassword.length < 8) {
+      setRecoveryError("Use at least 8 characters.");
+      return;
+    }
+    setRecoveryBusy(true);
+    setRecoveryError("");
+    try {
+      const code = recoveryShown || createRecoveryCode();
+      const authVerifier = await deriveAuthVerifier(user.username, recoveryPassword);
+      const recoveryVerifier = await deriveRecoveryVerifier(user.username, code);
+      const saved = await saveRecoveryCode(authVerifier, recoveryVerifier);
+      onAccount(saved.user, identity);
+      setRecoveryShown(code);
+      setRecoveryPassword("");
+    } catch (error) {
+      setRecoveryError(error instanceof Error ? error.message : "Couldn't save the recovery code.");
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }
+
   async function replaceKeys(event: FormEvent) {
     event.preventDefault();
     if (resetSecret.length < 8) {
@@ -3550,19 +3580,33 @@ export function ChatScreen({ user, identity, onLogout, onAccount }: ChatScreenPr
                 )}
                 <div className="row-actions">
                   {user.provider === "password" && (
-                    <button
-                      type="button"
-                      className="text"
-                      onClick={() => {
-                        setPasswordCurrent("");
-                        setPasswordNext("");
-                        setPasswordConfirm("");
-                        setPasswordError("");
-                        setDialog("password");
-                      }}
-                    >
-                      Change password
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="text"
+                        onClick={() => {
+                          setPasswordCurrent("");
+                          setPasswordNext("");
+                          setPasswordConfirm("");
+                          setPasswordError("");
+                          setDialog("password");
+                        }}
+                      >
+                        Change password
+                      </button>
+                      <button
+                        type="button"
+                        className="text"
+                        onClick={() => {
+                          setRecoveryPassword("");
+                          setRecoveryShown("");
+                          setRecoveryError("");
+                          setDialog("recovery");
+                        }}
+                      >
+                        Recovery code
+                      </button>
+                    </>
                   )}
                   <button type="button" className="text" onClick={onLogout}>Sign out</button>
                 </div>
@@ -3586,6 +3630,34 @@ export function ChatScreen({ user, identity, onLogout, onAccount }: ChatScreenPr
                 </label>
                 {passwordError && <p className="error">{passwordError}</p>}
                 <button className="primary" type="submit" disabled={passwordBusy}>{passwordBusy ? "Saving…" : "Save password"}</button>
+              </form>
+            )}
+            {dialog === "recovery" && (
+              <form onSubmit={(event) => void saveRecovery(event)}>
+                <h2>Recovery code</h2>
+                <p className="hint">
+                  {user.recoveryReady
+                    ? "A recovery code is already saved. Creating another one replaces it. If you forget the password, the code sets a new one and new encryption keys. Older messages stay unreadable."
+                    : "Save a recovery code somewhere offline. If you forget the password, it is the way back in. A reset starts new encryption keys, so older messages stay unreadable."}
+                </p>
+                {recoveryShown ? (
+                  <>
+                    <p className="recovery-code">{recoveryShown}</p>
+                    <button type="button" className="text" onClick={() => void navigator.clipboard.writeText(recoveryShown)}>
+                      Copy code
+                    </button>
+                    <button className="primary" type="button" onClick={() => setDialog(null)}>I've saved this code</button>
+                  </>
+                ) : (
+                  <>
+                    <label className="field">
+                      Current password
+                      <input type="password" value={recoveryPassword} onChange={(event) => setRecoveryPassword(event.target.value)} autoFocus />
+                    </label>
+                    {recoveryError && <p className="error">{recoveryError}</p>}
+                    <button className="primary" type="submit" disabled={recoveryBusy}>{recoveryBusy ? "Saving…" : "Create recovery code"}</button>
+                  </>
+                )}
               </form>
             )}
             {dialog === "reset" && (

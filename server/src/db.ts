@@ -14,6 +14,7 @@ export type UserRow = {
   wrapped_ecdsa: string | null;
   wrap_salt: string | null;
   wrap_iterations: number | null;
+  recovery_hash: string | null;
   created_at: string;
 };
 
@@ -49,6 +50,7 @@ export type AccountUser = PublicUser & {
   wrappedEcdsa: string | null;
   wrapSalt: string | null;
   wrapIterations: number | null;
+  recoveryReady: boolean;
 };
 
 export type StoredMessage = {
@@ -125,6 +127,7 @@ function toAccount(user: UserRow): AccountUser {
     wrappedEcdsa: user.wrapped_ecdsa,
     wrapSalt: user.wrap_salt,
     wrapIterations: user.wrap_iterations,
+    recoveryReady: Boolean(user.recovery_hash),
   };
 }
 
@@ -282,6 +285,10 @@ export function openDatabase(dbPath: string) {
   }
   if (!conversationColumns.some((column) => column.name === "title")) {
     db.exec("ALTER TABLE conversations ADD COLUMN title TEXT");
+  }
+  const userColumns = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
+  if (!userColumns.some((column) => column.name === "recovery_hash")) {
+    db.exec("ALTER TABLE users ADD COLUMN recovery_hash TEXT");
   }
   const memberColumns = db.prepare("PRAGMA table_info(members)").all() as Array<{ name: string }>;
   if (!memberColumns.some((column) => column.name === "role")) {
@@ -458,6 +465,13 @@ export function openDatabase(dbPath: string) {
     SET password_hash = ?, wrapped_ecdh = ?, wrapped_ecdsa = ?, wrap_salt = ?, wrap_iterations = ?
     WHERE id = ?
   `);
+  const updateRecovery = db.prepare("UPDATE users SET recovery_hash = ? WHERE id = ?");
+  const replaceLogin = db.prepare(`
+    UPDATE users
+    SET password_hash = ?, ecdh_public = ?, ecdsa_public = ?, wrapped_ecdh = ?, wrapped_ecdsa = ?, wrap_salt = ?, wrap_iterations = ?
+    WHERE id = ?
+  `);
+  const deleteUserSessions = db.prepare("DELETE FROM sessions WHERE user_id = ?");
   const insertAttachment = db.prepare(
     "INSERT INTO attachments (id, conversation_id, sender_id, byte_length, created_at) VALUES (?, ?, ?, ?, ?)",
   );
@@ -592,6 +606,7 @@ export function openDatabase(dbPath: string) {
       username: string;
       displayName: string;
       passwordHash: string;
+      recoveryHash: string;
       keys: KeyBackup;
     }) {
       const id = crypto.randomUUID();
@@ -611,6 +626,7 @@ export function openDatabase(dbPath: string) {
         input.keys.wrapIterations,
         now,
       );
+      updateRecovery.run(input.recoveryHash, id);
       return requireUser(id);
     },
     createGoogleUser(input: { username: string; displayName: string; googleSub: string; email: string }) {
@@ -625,6 +641,26 @@ export function openDatabase(dbPath: string) {
     },
     changePassword(userId: string, passwordHash: string, keys: KeyBackup) {
       updatePassword.run(passwordHash, keys.wrappedEcdh, keys.wrappedEcdsa, keys.wrapSalt, keys.wrapIterations, userId);
+      return requireUser(userId);
+    },
+    setRecoveryHash(userId: string, recoveryHash: string) {
+      updateRecovery.run(recoveryHash, userId);
+      return requireUser(userId);
+    },
+    replaceLogin(userId: string, passwordHash: string, keys: KeyBackup) {
+      withTransaction(() => {
+        replaceLogin.run(
+          passwordHash,
+          keys.ecdhPublic,
+          keys.ecdsaPublic,
+          keys.wrappedEcdh,
+          keys.wrappedEcdsa,
+          keys.wrapSalt,
+          keys.wrapIterations,
+          userId,
+        );
+        deleteUserSessions.run(userId);
+      });
       return requireUser(userId);
     },
     createSession(userId: string) {

@@ -9,6 +9,7 @@ import {
   decryptGroupMessage,
   decryptMessage,
   deriveAuthVerifier,
+  deriveRecoveryVerifier,
   encryptFile,
   encryptGroupMessage,
   encryptMessage,
@@ -31,10 +32,11 @@ type Account = {
 async function registerUser(base: string, username: string, password: string, identity: Identity) {
   const wrapped = await wrapIdentity(identity, password);
   const authVerifier = await deriveAuthVerifier(username, password);
+  const recoveryVerifier = await deriveRecoveryVerifier(username, "saved-recovery-code");
   const response = await fetch(`${base}/api/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username, displayName: username, authVerifier, ...wrapped }),
+    body: JSON.stringify({ username, displayName: username, authVerifier, recoveryVerifier, ...wrapped }),
   });
   const body = (await response.json()) as { token?: string; user?: Account; error?: string };
   assert.equal(response.status, 201, body.error);
@@ -694,6 +696,82 @@ test("hides a chat for one person and removes it without taking it from the othe
     const kept = bobGroup.conversations.find((chat) => chat.id === group.conversation.id);
     assert.ok(kept);
     assert.equal(kept.members.some((member) => member.username === "alice"), false);
+  } finally {
+    await started.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("resets a forgotten password with the recovery code and retires the old keys", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "whisper-forgot-"));
+  const started = await createServer({ dbPath: path.join(directory, "whisper.sqlite"), port: 0 });
+  const base = `http://127.0.0.1:${started.port}`;
+  try {
+    const aliceKeys = await generateIdentity();
+    const alice = await registerUser(base, "alice", "alice-password-1", aliceKeys);
+    const nextPassword = "alice-password-new";
+    const wrong = await fetch(`${base}/api/auth/forgot`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "alice",
+        recoveryVerifier: await deriveRecoveryVerifier("alice", "wrong-recovery-code"),
+        nextAuthVerifier: await deriveAuthVerifier("alice", nextPassword),
+        ...(await wrapIdentity(await generateIdentity(), nextPassword)),
+      }),
+    });
+    assert.equal(wrong.status, 401);
+    assert.equal((await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${alice.token}` } })).status, 200);
+
+    const nextKeys = await generateIdentity();
+    const reset = await fetch(`${base}/api/auth/forgot`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "alice",
+        recoveryVerifier: await deriveRecoveryVerifier("alice", "saved-recovery-code"),
+        nextAuthVerifier: await deriveAuthVerifier("alice", nextPassword),
+        ...(await wrapIdentity(nextKeys, nextPassword)),
+      }),
+    });
+    const resetBody = (await reset.json()) as {
+      error?: string;
+      user?: {
+        ecdhPublic: string;
+        ecdsaPublic: string;
+        wrappedEcdh: string;
+        wrappedEcdsa: string;
+        wrapSalt: string;
+        wrapIterations: number;
+      };
+    };
+    assert.equal(reset.status, 200, resetBody.error);
+    assert.notEqual(resetBody.user?.ecdhPublic, alice.user.ecdhPublic);
+    assert.equal((await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${alice.token}` } })).status, 401);
+    const oldLogin = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "alice", authVerifier: await deriveAuthVerifier("alice", "alice-password-1") }),
+    });
+    assert.equal(oldLogin.status, 401);
+    const newLogin = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "alice", authVerifier: await deriveAuthVerifier("alice", nextPassword) }),
+    });
+    assert.equal(newLogin.status, 200);
+    const unlocked = await unwrapIdentity(
+      {
+        ecdhPublic: resetBody.user!.ecdhPublic,
+        ecdsaPublic: resetBody.user!.ecdsaPublic,
+        wrappedEcdh: resetBody.user!.wrappedEcdh,
+        wrappedEcdsa: resetBody.user!.wrappedEcdsa,
+        wrapSalt: resetBody.user!.wrapSalt,
+        wrapIterations: resetBody.user!.wrapIterations,
+      },
+      nextPassword,
+    );
+    assert.equal(unlocked.ecdhPublic, nextKeys.ecdhPublic);
   } finally {
     await started.close();
     await rm(directory, { recursive: true, force: true });

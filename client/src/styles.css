@@ -87,6 +87,16 @@ button { cursor: pointer; }
 .divider::before, .divider::after { content: ""; height: 1px; background: var(--line); }
 .error { color: var(--danger); margin: 0 0 12px; }
 .notice { color: #ffe08a; margin: 0 0 12px; }
+.recovery-code {
+  font-family: ui-monospace, "Cascadia Mono", monospace;
+  letter-spacing: 0.06em;
+  font-size: 18px;
+  background: #0b1612;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px;
+  margin: 8px 0;
+}
 .error.inset, .notice.inset { margin: 8px 16px 0; }
 .row-actions { display: flex; justify-content: space-between; gap: 12px; margin-top: 14px; }
 .text { background: transparent; color: var(--accent); padding: 8px 0; }

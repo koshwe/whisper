@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
+  createRecoveryCode,
   deriveAuthVerifier,
+  deriveRecoveryVerifier,
   generateIdentity,
   unwrapIdentity,
   wrapIdentity,
@@ -16,17 +18,19 @@ import {
   loginAccount,
   logoutAccount,
   registerAccount,
+  resetForgottenPassword,
   resetKeys,
   saveKeys,
   setAuthToken,
   type Account,
 } from "./api";
 import { clearIdentity, loadIdentity, saveIdentity } from "./idb";
-import { AuthScreen } from "./ui/AuthScreen";
+import { AuthScreen, SaveRecovery } from "./ui/AuthScreen";
 import { ChatScreen } from "./ui/ChatScreen";
 import { KeyGate } from "./ui/KeyGate";
 
-type Phase = "boot" | "auth" | "setup" | "unlock" | "chat";
+type Phase = "boot" | "auth" | "save-code" | "setup" | "unlock" | "chat";
+const RECOVERY_KEY = "whisper.recovery";
 
 function wrappedFromAccount(account: Account): WrappedIdentity {
   if (
@@ -55,9 +59,16 @@ export function App() {
   const [identity, setIdentity] = useState<Identity | null>(null);
   const [googleEnabled, setGoogleEnabled] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [recoveryCode, setRecoveryCode] = useState<string | null>(null);
 
   async function enterAccount(account: Account) {
     setUser(account);
+    const pendingCode = sessionStorage.getItem(RECOVERY_KEY);
+    if (pendingCode) {
+      setRecoveryCode(pendingCode);
+      setPhase("save-code");
+      return;
+    }
     try {
       const stored = await loadIdentity(account.id);
       if (stored) {
@@ -134,6 +145,7 @@ export function App() {
     }
     if (user) await clearIdentity(user.id).catch(() => undefined);
     sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(RECOVERY_KEY);
     setAuthToken(null);
     setUser(null);
     setIdentity(null);
@@ -185,13 +197,48 @@ export function App() {
         onRegister={async (username, displayName, password) => {
           const created = await generateIdentity();
           const wrapped = await wrapIdentity(created, password);
+          const code = createRecoveryCode();
           const authVerifier = await deriveAuthVerifier(username, password);
-          const session = await registerAccount({ username, displayName, authVerifier, ...wrapped });
+          const recoveryVerifier = await deriveRecoveryVerifier(username, code);
+          const session = await registerAccount({ username, displayName, authVerifier, recoveryVerifier, ...wrapped });
+          sessionStorage.setItem(TOKEN_KEY, session.token);
+          sessionStorage.setItem(RECOVERY_KEY, code);
+          setAuthToken(session.token);
+          await saveIdentity(session.user.id, created);
+          setUser(session.user);
+          setIdentity(created);
+          setRecoveryCode(code);
+          setPhase("save-code");
+        }}
+        onResetPassword={async (username, recoveryCodeInput, password) => {
+          const created = await generateIdentity();
+          const wrapped = await wrapIdentity(created, password);
+          const recoveryVerifier = await deriveRecoveryVerifier(username, recoveryCodeInput);
+          const nextAuthVerifier = await deriveAuthVerifier(username, password);
+          const session = await resetForgottenPassword({
+            username,
+            recoveryVerifier,
+            nextAuthVerifier,
+            ...wrapped,
+          });
           sessionStorage.setItem(TOKEN_KEY, session.token);
           setAuthToken(session.token);
           await saveIdentity(session.user.id, created);
           setUser(session.user);
           setIdentity(created);
+          setPhase("chat");
+        }}
+      />
+    );
+  }
+
+  if (phase === "save-code" && recoveryCode) {
+    return (
+      <SaveRecovery
+        code={recoveryCode}
+        onContinue={() => {
+          sessionStorage.removeItem(RECOVERY_KEY);
+          setRecoveryCode(null);
           setPhase("chat");
         }}
       />

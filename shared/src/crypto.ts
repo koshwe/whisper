@@ -199,6 +199,32 @@ export async function deriveAuthVerifier(username: string, password: string): Pr
   return bytesToBase64(new Uint8Array(bits));
 }
 
+const RECOVERY_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789";
+
+export function normalizeRecoveryCode(code: string) {
+  return code.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+export function createRecoveryCode() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  let raw = "";
+  for (const byte of bytes) raw += RECOVERY_ALPHABET[byte % RECOVERY_ALPHABET.length];
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
+}
+
+export async function deriveRecoveryVerifier(username: string, code: string): Promise<string> {
+  const normalized = normalizeRecoveryCode(code);
+  if (normalized.length < 16) throw new Error("Enter the full recovery code.");
+  const salt = encode(`whisper-recovery-v1:${username.trim().toLowerCase()}`);
+  const material = await webCrypto().importKey("raw", toArrayBuffer(encode(normalized)), "PBKDF2", false, ["deriveBits"]);
+  const bits = await webCrypto().deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: toArrayBuffer(salt), iterations: AUTH_ITERATIONS },
+    material,
+    256,
+  );
+  return bytesToBase64(new Uint8Array(bits));
+}
+
 async function encryptPacked(value: string, key: CryptoKey): Promise<string> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await webCrypto().encrypt({ name: "AES-GCM", iv: toArrayBuffer(iv) }, key, toArrayBuffer(encode(value)));
