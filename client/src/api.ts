@@ -15,6 +15,7 @@ export type Account = PublicUser & {
   wrappedEcdsa: string | null;
   wrapSalt: string | null;
   wrapIterations: number | null;
+  recoveryReady: boolean;
 };
 
 export type ServerMessage = {
@@ -54,6 +55,7 @@ export type Conversation = {
   lastMessageAt: string | null;
   unreadCount: number;
   peerLastReadAt: string | null;
+  hidden: boolean;
   peerOnline?: boolean;
   viewerRole: "admin" | "member" | null;
   peer: PublicUser | null;
@@ -89,7 +91,7 @@ export function getConfig() {
   return request<{ googleEnabled: boolean }>("/api/config");
 }
 
-export function registerAccount(body: WrappedIdentity & { username: string; displayName: string; authVerifier: string }) {
+export function registerAccount(body: WrappedIdentity & { username: string; displayName: string; authVerifier: string; recoveryVerifier: string }) {
   return request<{ token: string; user: Account }>("/api/auth/register", { method: "POST", body: JSON.stringify(body) });
 }
 
@@ -130,6 +132,19 @@ export function changePassword(body: WrappedIdentity & { authVerifier: string; n
   return request<{ user: Account }>("/api/auth/password", { method: "POST", body: JSON.stringify(body) });
 }
 
+export function saveRecoveryCode(authVerifier: string, recoveryVerifier: string) {
+  return request<{ user: Account }>("/api/auth/recovery", {
+    method: "POST",
+    body: JSON.stringify({ authVerifier, recoveryVerifier }),
+  });
+}
+
+export function resetForgottenPassword(
+  body: WrappedIdentity & { username: string; recoveryVerifier: string; nextAuthVerifier: string },
+) {
+  return request<{ token: string; user: Account }>("/api/auth/forgot", { method: "POST", body: JSON.stringify(body) });
+}
+
 export function saveKeys(keys: WrappedIdentity) {
   return request<{ user: Account }>("/api/keys", { method: "POST", body: JSON.stringify(keys) });
 }
@@ -148,6 +163,17 @@ export function listUsers() {
 
 export function listConversations() {
   return request<{ conversations: Conversation[] }>("/api/conversations");
+}
+
+export function setChatHidden(conversationId: string, hidden: boolean) {
+  return request<{ conversation: Conversation }>(`/api/conversations/${conversationId}/hidden`, {
+    method: "POST",
+    body: JSON.stringify({ hidden }),
+  });
+}
+
+export function removeChat(conversationId: string) {
+  return request<{ ok: boolean }>(`/api/conversations/${conversationId}`, { method: "DELETE" });
 }
 
 export function openConversation(username: string) {

@@ -245,6 +245,7 @@ export function registerRoutes(app: Express, db: WhisperDb, filesDir: string) {
       const username = normalizeUsername(body.username);
       const displayName = normalizeDisplayName(body.displayName, username);
       const authVerifier = requireBase64(body.authVerifier, "login verifier", 100);
+      const recoveryVerifier = requireBase64(body.recoveryVerifier, "recovery code", 100);
       const keys = parseKeys(body);
       if (db.getUserByUsername(username)) throw new HttpError(409, "That username is taken.");
       try {
@@ -252,6 +253,7 @@ export function registerRoutes(app: Express, db: WhisperDb, filesDir: string) {
           username,
           displayName,
           passwordHash: hashVerifier(authVerifier),
+          recoveryHash: hashVerifier(recoveryVerifier),
           keys,
         });
         res.status(201).json(sessionResponse(db, user));
@@ -330,6 +332,48 @@ export function registerRoutes(app: Express, db: WhisperDb, filesDir: string) {
       }
       const saved = db.changePassword(user.id, hashVerifier(nextAuthVerifier), keys);
       res.json({ user: db.toAccount(saved) });
+    }),
+  );
+
+  app.post(
+    "/api/auth/recovery",
+    asyncRoute(async (req, res) => {
+      const user = currentUser(req, db);
+      if (!rateLimit(`recovery:${user.id}`, 5, 10 * 60 * 1000)) {
+        throw new HttpError(429, "Too many attempts. Wait a few minutes and try again.");
+      }
+      if (!user.password_hash) throw new HttpError(400, "This account signs in with Gmail.");
+      const body = req.body as Record<string, unknown>;
+      const authVerifier = requireBase64(body.authVerifier, "login verifier", 100);
+      const recoveryVerifier = requireBase64(body.recoveryVerifier, "recovery code", 100);
+      if (!verifierMatches(authVerifier, user.password_hash)) {
+        throw new HttpError(401, "That password doesn't match this account.");
+      }
+      const saved = db.setRecoveryHash(user.id, hashVerifier(recoveryVerifier));
+      res.json({ user: db.toAccount(saved) });
+    }),
+  );
+
+  app.post(
+    "/api/auth/forgot",
+    asyncRoute(async (req, res) => {
+      if (!rateLimit(`forgot:${clientIp(req)}`, 8, 10 * 60 * 1000)) {
+        throw new HttpError(429, "Too many attempts. Wait a few minutes and try again.");
+      }
+      const body = req.body as Record<string, unknown>;
+      const username = normalizeUsername(body.username);
+      const recoveryVerifier = requireBase64(body.recoveryVerifier, "recovery code", 100);
+      const nextAuthVerifier = requireBase64(body.nextAuthVerifier, "login verifier", 100);
+      const keys = parseKeys(body);
+      const user = db.getUserByUsername(username);
+      const stored = user?.recovery_hash ?? hashVerifier("missing-recovery");
+      const matches = verifierMatches(recoveryVerifier, stored);
+      if (!user?.password_hash || !user.recovery_hash || !matches) {
+        throw new HttpError(401, "That recovery code doesn't match this username.");
+      }
+      const saved = db.replaceLogin(user.id, hashVerifier(nextAuthVerifier), keys);
+      publishKeys(db, db.toAccount(saved));
+      res.json(sessionResponse(db, saved));
     }),
   );
 
@@ -448,6 +492,7 @@ export function registerRoutes(app: Express, db: WhisperDb, filesDir: string) {
       const peer = db.getUserByUsername(username);
       if (!peer) throw new HttpError(404, "No one uses that username.");
       const conversationId = db.openDirectConversation(user.id, peer.id);
+      db.restoreChat(conversationId, user.id);
       for (const memberId of db.listMemberIds(conversationId)) {
         const next = db.getConversation(conversationId, memberId);
         if (next) sendToUser(memberId, { type: "conversation", conversation: decorate(next) });
@@ -544,6 +589,45 @@ export function registerRoutes(app: Express, db: WhisperDb, filesDir: string) {
       for (const memberId of db.listMemberIds(conversation.id)) {
         const next = db.getConversation(conversation.id, memberId);
         if (next) sendToUser(memberId, { type: "conversation", conversation: decorate(next) });
+      }
+      res.json({ ok: true });
+    }),
+  );
+
+  app.post(
+    "/api/conversations/:id/hidden",
+    asyncRoute(async (req, res) => {
+      const user = currentUser(req, db);
+      const conversationId = req.params.id;
+      if (!db.isMember(conversationId, user.id)) throw new HttpError(404, "Chat not found.");
+      const hidden = (req.body as { hidden?: unknown }).hidden;
+      if (typeof hidden !== "boolean") throw new HttpError(400, "Say whether to hide this chat.");
+      db.setChatHidden(conversationId, user.id, hidden);
+      const conversation = db.getConversation(conversationId, user.id);
+      if (!conversation) throw new HttpError(404, "Chat not found.");
+      const decorated = decorate(conversation);
+      sendToUser(user.id, { type: "conversation", conversation: decorated });
+      res.json({ conversation: decorated });
+    }),
+  );
+
+  app.delete(
+    "/api/conversations/:id",
+    asyncRoute(async (req, res) => {
+      const user = currentUser(req, db);
+      const conversation = db.getConversation(req.params.id, user.id);
+      if (!conversation) throw new HttpError(404, "Chat not found.");
+      if (conversation.kind === "group") {
+        if (!db.removeMember(conversation.id, user.id)) throw new HttpError(404, "Chat not found.");
+        sendToUser(user.id, { type: "removed", conversationId: conversation.id });
+        for (const memberId of db.listMemberIds(conversation.id)) {
+          const next = db.getConversation(conversation.id, memberId);
+          if (next) sendToUser(memberId, { type: "conversation", conversation: decorate(next) });
+        }
+      } else if (!db.removeDirectChat(conversation.id, user.id)) {
+        throw new HttpError(404, "Chat not found.");
+      } else {
+        sendToUser(user.id, { type: "removed", conversationId: conversation.id });
       }
       res.json({ ok: true });
     }),

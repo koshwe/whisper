@@ -7,14 +7,17 @@ type AuthScreenProps = {
   notice: string | null;
   onLogin: (username: string, password: string) => Promise<void>;
   onRegister: (username: string, displayName: string, password: string) => Promise<void>;
+  onResetPassword: (username: string, recoveryCode: string, password: string) => Promise<void>;
 };
 
-export function AuthScreen({ googleEnabled, notice, onLogin, onRegister }: AuthScreenProps) {
-  const [mode, setMode] = useState<"login" | "register">("login");
+export function AuthScreen({ googleEnabled, notice, onLogin, onRegister, onResetPassword }: AuthScreenProps) {
+  const [mode, setMode] = useState<"login" | "register" | "forgot">("login");
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState("");
+  const [understand, setUnderstand] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -30,14 +33,23 @@ export function AuthScreen({ googleEnabled, notice, onLogin, onRegister }: AuthS
       setError("Use at least 8 characters.");
       return;
     }
-    if (mode === "register" && password !== confirm) {
+    if ((mode === "register" || mode === "forgot") && password !== confirm) {
       setError("Those passwords don't match.");
+      return;
+    }
+    if (mode === "forgot" && recoveryCode.toLowerCase().replace(/[^a-z0-9]/g, "").length < 16) {
+      setError("Enter the full recovery code.");
+      return;
+    }
+    if (mode === "forgot" && !understand) {
+      setError("Confirm that older messages will stay unreadable.");
       return;
     }
     setBusy(true);
     setError(null);
     try {
       if (mode === "login") await onLogin(normalized, password);
+      else if (mode === "forgot") await onResetPassword(normalized, recoveryCode, password);
       else await onRegister(normalized, displayName.trim() || normalized, password);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Something went wrong.");
@@ -65,15 +77,29 @@ export function AuthScreen({ googleEnabled, notice, onLogin, onRegister }: AuthS
         </ul>
       </section>
       <section className="auth-card">
-        <div className="segmented" role="tablist" aria-label="Account">
-          <button type="button" role="tab" aria-selected={mode === "login"} className={mode === "login" ? "on" : ""} onClick={() => setMode("login")}>
-            Log in
+        {mode === "forgot" ? (
+          <button type="button" className="text" onClick={() => { setMode("login"); setError(null); }}>
+            Back to log in
           </button>
-          <button type="button" role="tab" aria-selected={mode === "register"} className={mode === "register" ? "on" : ""} onClick={() => setMode("register")}>
-            Create account
-          </button>
-        </div>
+        ) : (
+          <div className="segmented" role="tablist" aria-label="Account">
+            <button type="button" role="tab" aria-selected={mode === "login"} className={mode === "login" ? "on" : ""} onClick={() => setMode("login")}>
+              Log in
+            </button>
+            <button type="button" role="tab" aria-selected={mode === "register"} className={mode === "register" ? "on" : ""} onClick={() => setMode("register")}>
+              Create account
+            </button>
+          </div>
+        )}
         <form onSubmit={(event) => void submit(event)}>
+          {mode === "forgot" && (
+            <>
+              <h2>Reset password</h2>
+              <p className="hint">
+                Whisper never stores the password, so the old one cannot be sent back. The recovery code sets a new password and new encryption keys. Older messages stay unreadable.
+              </p>
+            </>
+          )}
           <label className="field">
             Username
             <input
@@ -96,8 +122,21 @@ export function AuthScreen({ googleEnabled, notice, onLogin, onRegister }: AuthS
               />
             </label>
           )}
+          {mode === "forgot" && (
+            <label className="field">
+              Recovery code
+              <input
+                value={recoveryCode}
+                onChange={(event) => setRecoveryCode(event.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="abcd-efgh-ijkl-mnop"
+                required
+              />
+            </label>
+          )}
           <label className="field">
-            Password
+            {mode === "forgot" ? "New password" : "Password"}
             <span className="password-row">
               <input
                 type={showPassword ? "text" : "password"}
@@ -112,7 +151,7 @@ export function AuthScreen({ googleEnabled, notice, onLogin, onRegister }: AuthS
               </button>
             </span>
           </label>
-          {mode === "register" && (
+          {(mode === "register" || mode === "forgot") && (
             <label className="field">
               Confirm password
               <input
@@ -125,19 +164,32 @@ export function AuthScreen({ googleEnabled, notice, onLogin, onRegister }: AuthS
               />
             </label>
           )}
+          {mode === "forgot" && (
+            <label className="check">
+              <input type="checkbox" checked={understand} onChange={(event) => setUnderstand(event.target.checked)} />
+              I understand older messages will be unreadable.
+            </label>
+          )}
+          {mode === "login" && (
+            <button type="button" className="text" onClick={() => { setMode("forgot"); setError(null); }}>
+              Forgot password?
+            </button>
+          )}
           <p className="hint">
             {mode === "register"
-              ? "This password encrypts your keys before anything is saved. Whisper stores a login verifier, not the password itself."
-              : "The same password unlocks your encrypted keys on this browser."}
+              ? "This password encrypts your keys before anything is saved. Whisper stores a login verifier, not the password itself. A recovery code is shown once after the account is created."
+              : mode === "forgot"
+                ? "Gmail accounts sign in with Gmail. This reset is for a username and password."
+                : "The same password unlocks your encrypted keys on this browser."}
           </p>
           {notice && <p className="notice">{notice}</p>}
           {error && <p className="error">{error}</p>}
           <button className="primary" type="submit" disabled={busy}>
-            {busy ? "Encrypting…" : mode === "login" ? "Log in" : "Create account"}
+            {busy ? "Encrypting…" : mode === "login" ? "Log in" : mode === "forgot" ? "Reset password" : "Create account"}
           </button>
         </form>
-        <div className="divider">or</div>
-        {googleEnabled ? (
+        {mode !== "forgot" && <div className="divider">or</div>}
+        {mode !== "forgot" && (googleEnabled ? (
           <a className="google" href="/api/auth/google">
             Continue with Gmail
           </a>
@@ -151,7 +203,36 @@ export function AuthScreen({ googleEnabled, notice, onLogin, onRegister }: AuthS
           >
             Continue with Gmail
           </button>
-        )}
+        ))}
+      </section>
+    </main>
+  );
+}
+
+export function SaveRecovery({ code, onContinue }: { code: string; onContinue: () => void }) {
+  const [copied, setCopied] = useState(false);
+
+  return (
+    <main className="auth-page single">
+      <section className="auth-card">
+        <p className="eyebrow">Save this once</p>
+        <h1>Recovery code</h1>
+        <p className="hint">
+          If you forget the password, this code is the way back in. Whisper cannot show it again. A reset starts new encryption keys, so older messages stay unreadable.
+        </p>
+        <p className="recovery-code">{code}</p>
+        <button
+          type="button"
+          className="text"
+          onClick={() => {
+            void navigator.clipboard.writeText(code).then(() => setCopied(true));
+          }}
+        >
+          {copied ? "Copied" : "Copy code"}
+        </button>
+        <button className="primary" type="button" onClick={onContinue}>
+          I've saved this code
+        </button>
       </section>
     </main>
   );

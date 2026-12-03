@@ -14,6 +14,7 @@ export type UserRow = {
   wrapped_ecdsa: string | null;
   wrap_salt: string | null;
   wrap_iterations: number | null;
+  recovery_hash: string | null;
   created_at: string;
 };
 
@@ -49,6 +50,7 @@ export type AccountUser = PublicUser & {
   wrappedEcdsa: string | null;
   wrapSalt: string | null;
   wrapIterations: number | null;
+  recoveryReady: boolean;
 };
 
 export type StoredMessage = {
@@ -88,6 +90,7 @@ export type ConversationSummary = {
   lastMessageAt: string | null;
   unreadCount: number;
   peerLastReadAt: string | null;
+  hidden: boolean;
   viewerRole: "admin" | "member" | null;
   peer: PublicUser | null;
   members: MemberUser[];
@@ -124,6 +127,7 @@ function toAccount(user: UserRow): AccountUser {
     wrappedEcdsa: user.wrapped_ecdsa,
     wrapSalt: user.wrap_salt,
     wrapIterations: user.wrap_iterations,
+    recoveryReady: Boolean(user.recovery_hash),
   };
 }
 
@@ -282,9 +286,19 @@ export function openDatabase(dbPath: string) {
   if (!conversationColumns.some((column) => column.name === "title")) {
     db.exec("ALTER TABLE conversations ADD COLUMN title TEXT");
   }
+  const userColumns = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
+  if (!userColumns.some((column) => column.name === "recovery_hash")) {
+    db.exec("ALTER TABLE users ADD COLUMN recovery_hash TEXT");
+  }
   const memberColumns = db.prepare("PRAGMA table_info(members)").all() as Array<{ name: string }>;
   if (!memberColumns.some((column) => column.name === "role")) {
     db.exec("ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'");
+  }
+  if (!memberColumns.some((column) => column.name === "hidden")) {
+    db.exec("ALTER TABLE members ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!memberColumns.some((column) => column.name === "removed")) {
+    db.exec("ALTER TABLE members ADD COLUMN removed INTEGER NOT NULL DEFAULT 0");
   }
   const groupsMissingAdmin = db.prepare(`
     SELECT id FROM conversations
@@ -337,7 +351,7 @@ export function openDatabase(dbPath: string) {
   const listConversationRows = db.prepare(`
     SELECT id, kind, title, created_at, last_message_at
     FROM conversations
-    WHERE id IN (SELECT conversation_id FROM members WHERE user_id = ?)
+    WHERE id IN (SELECT conversation_id FROM members WHERE user_id = ? AND removed = 0)
     ORDER BY COALESCE(last_message_at, created_at) DESC
   `);
   const otherMembers = db.prepare(`
@@ -351,7 +365,10 @@ export function openDatabase(dbPath: string) {
   const earliestMemberId = db.prepare("SELECT user_id FROM members WHERE conversation_id = ? ORDER BY rowid ASC LIMIT 1");
   const memberIdRows = db.prepare("SELECT user_id AS id FROM members WHERE conversation_id = ?");
   const conversationKind = db.prepare("SELECT kind FROM conversations WHERE id = ?");
-  const memberRead = db.prepare("SELECT last_read_at FROM members WHERE conversation_id = ? AND user_id = ?");
+  const memberRead = db.prepare("SELECT last_read_at, hidden FROM members WHERE conversation_id = ? AND user_id = ?");
+  const setHidden = db.prepare("UPDATE members SET hidden = ? WHERE conversation_id = ? AND user_id = ?");
+  const setRemoved = db.prepare("UPDATE members SET removed = ? WHERE conversation_id = ? AND user_id = ?");
+  const restoreMembership = db.prepare("UPDATE members SET hidden = 0, removed = 0 WHERE conversation_id = ? AND user_id = ?");
   const lastMessage = db.prepare(
     "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1",
   );
@@ -448,6 +465,13 @@ export function openDatabase(dbPath: string) {
     SET password_hash = ?, wrapped_ecdh = ?, wrapped_ecdsa = ?, wrap_salt = ?, wrap_iterations = ?
     WHERE id = ?
   `);
+  const updateRecovery = db.prepare("UPDATE users SET recovery_hash = ? WHERE id = ?");
+  const replaceLogin = db.prepare(`
+    UPDATE users
+    SET password_hash = ?, ecdh_public = ?, ecdsa_public = ?, wrapped_ecdh = ?, wrapped_ecdsa = ?, wrap_salt = ?, wrap_iterations = ?
+    WHERE id = ?
+  `);
+  const deleteUserSessions = db.prepare("DELETE FROM sessions WHERE user_id = ?");
   const insertAttachment = db.prepare(
     "INSERT INTO attachments (id, conversation_id, sender_id, byte_length, created_at) VALUES (?, ?, ?, ?, ?)",
   );
@@ -530,7 +554,7 @@ export function openDatabase(dbPath: string) {
     const peer = kind === "direct" ? others[0] : null;
     const roleRow = memberRole.get(conversation.id, userId) as { role: string } | undefined;
     const viewerRole = kind === "group" ? (roleRow?.role === "admin" ? "admin" : "member") : null;
-    const mine = memberRead.get(conversation.id, userId) as { last_read_at: string | null } | undefined;
+    const mine = memberRead.get(conversation.id, userId) as { last_read_at: string | null; hidden: number | null } | undefined;
     const readAt = mine?.last_read_at ?? null;
     const unread = kind === "group"
       ? (groupUnread.get(userId, conversation.id, userId, readAt) as { count: number })
@@ -551,6 +575,7 @@ export function openDatabase(dbPath: string) {
       lastMessageAt: conversation.last_message_at,
       unreadCount: Number(unread.count),
       peerLastReadAt,
+      hidden: Number(mine?.hidden ?? 0) === 1,
       viewerRole,
       peer,
       members: others,
@@ -581,6 +606,7 @@ export function openDatabase(dbPath: string) {
       username: string;
       displayName: string;
       passwordHash: string;
+      recoveryHash: string;
       keys: KeyBackup;
     }) {
       const id = crypto.randomUUID();
@@ -600,6 +626,7 @@ export function openDatabase(dbPath: string) {
         input.keys.wrapIterations,
         now,
       );
+      updateRecovery.run(input.recoveryHash, id);
       return requireUser(id);
     },
     createGoogleUser(input: { username: string; displayName: string; googleSub: string; email: string }) {
@@ -614,6 +641,26 @@ export function openDatabase(dbPath: string) {
     },
     changePassword(userId: string, passwordHash: string, keys: KeyBackup) {
       updatePassword.run(passwordHash, keys.wrappedEcdh, keys.wrappedEcdsa, keys.wrapSalt, keys.wrapIterations, userId);
+      return requireUser(userId);
+    },
+    setRecoveryHash(userId: string, recoveryHash: string) {
+      updateRecovery.run(recoveryHash, userId);
+      return requireUser(userId);
+    },
+    replaceLogin(userId: string, passwordHash: string, keys: KeyBackup) {
+      withTransaction(() => {
+        replaceLogin.run(
+          passwordHash,
+          keys.ecdhPublic,
+          keys.ecdsaPublic,
+          keys.wrappedEcdh,
+          keys.wrappedEcdsa,
+          keys.wrapSalt,
+          keys.wrapIterations,
+          userId,
+        );
+        deleteUserSessions.run(userId);
+      });
       return requireUser(userId);
     },
     createSession(userId: string) {
@@ -640,7 +687,11 @@ export function openDatabase(dbPath: string) {
     openDirectConversation(userA: string, userB: string) {
       const key = [userA, userB].sort().join(":");
       const existing = conversationByKey.get(key) as { id: string } | undefined;
-      if (existing) return existing.id;
+      if (existing) {
+        if (!memberExists.get(existing.id, userA)) insertMember.run(existing.id, userA, "member");
+        if (!memberExists.get(existing.id, userB)) insertMember.run(existing.id, userB, "member");
+        return existing.id;
+      }
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
       try {
@@ -695,6 +746,21 @@ export function openDatabase(dbPath: string) {
       const count = memberCount.get(conversationId) as { count: number };
       if (Number(count.count) >= 16) return false;
       insertMember.run(conversationId, userId, "member");
+      return true;
+    },
+    setChatHidden(conversationId: string, userId: string, hidden: boolean) {
+      if (!memberExists.get(conversationId, userId)) return false;
+      setHidden.run(hidden ? 1 : 0, conversationId, userId);
+      return true;
+    },
+    restoreChat(conversationId: string, userId: string) {
+      if (!memberExists.get(conversationId, userId)) return false;
+      restoreMembership.run(conversationId, userId);
+      return true;
+    },
+    removeDirectChat(conversationId: string, userId: string) {
+      if (kindOf(conversationId) !== "direct" || !memberExists.get(conversationId, userId)) return false;
+      setRemoved.run(1, conversationId, userId);
       return true;
     },
     removeMember(conversationId: string, userId: string) {
